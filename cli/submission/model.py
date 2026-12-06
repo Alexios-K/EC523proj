@@ -5,7 +5,17 @@ Follows the paper's DCCRN-E configuration and the authors' reference code
 channels {32,64,128,256,256,256}, kernel (5,2), stride (2,1); a two-layer
 complex LSTM (128 real + 128 imaginary units) with a 1024-unit projection;
 and the E (polar) mask. STFT: 25 ms sqrt-Hann window, 6.25 ms hop, 512 FFT.
-The model is causal in time; the encoder pads only past frames.
+Non-causal variant: each complex LSTM runs in both time directions
+(bidirectional), so the model sees future context. The conv encoder/decoder
+are unchanged (they still pad only past frames). Checkpoints of the causal
+midway model do not load strictly into this one.
+
+SOFT_LIMIT: smooth output saturation, identity for |y| <= LIMIT_KNEE and
+above the knee k + (c-k) tanh((|y|-k)/(c-k)) with ceiling c = LIMIT_CEILING,
+continuous with slope 1 at the knee and strictly below 1.0.
+                 It is a fixed layer of the network (applied in forward, so it
+                 is also present in training), not post-hoc clipping; confirm
+                 with course staff that it is allowed before submitting it.
 
 The paper's text lists channels {32,64,128,128,256,256} (2.93M parameters),
 but its reported 3.7M parameters match the reference code's
@@ -22,6 +32,10 @@ filenames, targets, SNRs, transcripts, or metadata.
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+SOFT_LIMIT = False
+LIMIT_KNEE = 0.9
+LIMIT_CEILING = 0.999
 
 
 class ComplexConv2d(nn.Module):
@@ -65,16 +79,20 @@ class ComplexConvTranspose2d(nn.Module):
 class ComplexLSTM(nn.Module):
     """Complex LSTM on [T, B, D] real/imag pairs (the reference 'NavieComplexLSTM')."""
 
-    def __init__(self, input_size, hidden_size, projection_dim=None):
+    def __init__(self, input_size, hidden_size, projection_dim=None, bidirectional=False):
         super().__init__()
-        self.real = nn.LSTM(input_size // 2, hidden_size // 2)
-        self.imag = nn.LSTM(input_size // 2, hidden_size // 2)
+        self.real = nn.LSTM(input_size // 2, hidden_size // 2, bidirectional=bidirectional)
+        self.imag = nn.LSTM(input_size // 2, hidden_size // 2, bidirectional=bidirectional)
+        out = (hidden_size // 2) * (2 if bidirectional else 1)  # per real/imag part
+        self.output_size = 2 * out if projection_dim is None else projection_dim
         self.proj_r = self.proj_i = None
         if projection_dim is not None:
-            self.proj_r = nn.Linear(hidden_size // 2, projection_dim // 2)
-            self.proj_i = nn.Linear(hidden_size // 2, projection_dim // 2)
+            self.proj_r = nn.Linear(out, projection_dim // 2)
+            self.proj_i = nn.Linear(out, projection_dim // 2)
 
     def forward(self, r, i):
+        self.real.flatten_parameters()
+        self.imag.flatten_parameters()
         rr, ii = self.real(r)[0], self.imag(i)[0]
         ri, ir = self.imag(r)[0], self.real(i)[0]
         real, imag = rr - ii, ir + ri
@@ -92,11 +110,13 @@ def complex_cat(a, b):
 
 class DCCRN(nn.Module):
     def __init__(self, sample_rate=16_000, win_len=400, hop=100, n_fft=512,
-                 channels=(32, 64, 128, 256, 256, 256), rnn_units=256, rnn_layers=2):
+                 channels=(32, 64, 128, 256, 256, 256), rnn_units=256, rnn_layers=2,
+                 bidirectional=True, soft_limit=False, limit_knee=0.9, limit_ceiling=0.999):
         super().__init__()
         if sample_rate != 16_000:
             raise ValueError("the course interface is fixed at 16 kHz")
         self.win_len, self.hop, self.n_fft = win_len, hop, n_fft
+        self.soft_limit, self.limit_knee, self.limit_ceiling = soft_limit, limit_knee, limit_ceiling
         self.register_buffer("window", torch.hann_window(win_len) ** 0.5, persistent=True)
 
         ch = (2,) + tuple(channels)
@@ -106,11 +126,14 @@ class DCCRN(nn.Module):
         )
         freq = (n_fft // 2) // 2 ** (len(ch) - 1)  # 256 bins (DC dropped) -> 4
         feat = freq * ch[-1]
-        self.rnn = nn.ModuleList(
-            ComplexLSTM(feat if k == 0 else rnn_units, rnn_units,
-                        projection_dim=feat if k == rnn_layers - 1 else None)
-            for k in range(rnn_layers)
-        )
+        rnn, size = [], feat
+        for k in range(rnn_layers):
+            layer = ComplexLSTM(size, rnn_units,
+                                projection_dim=feat if k == rnn_layers - 1 else None,
+                                bidirectional=bidirectional)
+            rnn.append(layer)
+            size = layer.output_size
+        self.rnn = nn.ModuleList(rnn)
         decoder = []
         for k in range(len(ch) - 1, 0, -1):
             layers = [ComplexConvTranspose2d(ch[k] * 2, ch[k - 1])]
@@ -150,8 +173,14 @@ class DCCRN(nn.Module):
         # Written without angle() so gradients stay finite where M = 0.
         mag = torch.sqrt(mask[:, 0] ** 2 + mask[:, 1] ** 2 + 1e-8)
         est = spec * torch.complex(mask[:, 0], mask[:, 1]) * (torch.tanh(mag) / mag)
-        return torch.istft(est, self.n_fft, self.hop, self.win_len, self.window,
-                           center=True, length=length)
+        y = torch.istft(est, self.n_fft, self.hop, self.win_len, self.window,
+                        center=True, length=length)
+        if self.soft_limit:
+            k, c = self.limit_knee, self.limit_ceiling
+            over = (y.abs() - k).clamp_min(0)  # 0 at and below the knee
+            y = torch.where(y.abs() > k,
+                            torch.sign(y) * (k + (c - k) * torch.tanh(over / (c - k))), y)
+        return y
 
     def enhance(self, waveform: torch.Tensor, sample_rate: int) -> torch.Tensor:
         if sample_rate != 16_000 or waveform.ndim != 2 or waveform.shape[0] != 1:
@@ -160,8 +189,10 @@ class DCCRN(nn.Module):
         padded = waveform
         if length < self.n_fft:  # reflect padding in the STFT needs a few frames
             padded = F.pad(waveform, (0, self.n_fft - length))
-        return self.forward(padded)[..., :length]
+        with torch.backends.cudnn.flags(enabled=False):
+            return self.forward(padded)[..., :length]
 
 
 def build_enhancer(sample_rate: int) -> nn.Module:
-    return DCCRN(sample_rate=sample_rate)
+    return DCCRN(sample_rate=sample_rate, soft_limit=SOFT_LIMIT,
+                 limit_knee=LIMIT_KNEE, limit_ceiling=LIMIT_CEILING)

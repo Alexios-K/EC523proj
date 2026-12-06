@@ -11,11 +11,28 @@ Model-selection rule: keep the epoch with the highest dev A(D) on noisy
 inputs. The learning rate halves when the run's own objective on dev stops
 improving (for --loss sisnr, dev SI-SNR loss);
 training stops early when dev A(D) has not improved for --early-stop epochs.
+With --select score, the kept epoch is instead the one with the highest
+leaderboard formula on dev, 100(0.85 A_noisy + 0.15 A_clean), where A_clean
+scores the model run on the clean dev inputs (clean preservation).
+
+Training-data options (all off by default, which reproduces the midway runs):
+  --remix-prob p   replace an example's noise with the noise (noisy - clean) of a
+                   different *training* utterance, at an SNR drawn uniformly from
+                   --remix-snr LO HI (new speech/noise/SNR combinations).
+  --clean-prob p   feed the clean crop as input with itself as target, so the
+                   model learns to leave clean speech untouched.
+  --gain-db LO HI  random level change applied identically to input and target.
+Any augmented pair whose input peak exceeds 1.0 is scaled down (both signals
+by the same factor), so the clean/noisy relationship is preserved.
+  --ema DECAY      keep an exponential moving average of the weights; dev
+                   evaluation and the saved model.safetensors use the average.
+  --init FILE      start from an existing .safetensors checkpoint (fine-tuning).
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import importlib.util
 import json
@@ -28,12 +45,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from scipy.io import wavfile
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "cli"))
-from metrics import quality, si_sdr  # noqa: E402
+from metrics import leaderboard, quality, si_sdr  # noqa: E402
 
 DATA_ROOT = Path("/projectnb/ec523kb/projects/DeNoise/16khz")
 SAMPLE_RATE = 16_000
@@ -65,8 +82,39 @@ def load_split(manifest: Path, split: str, workers: int) -> tuple[list[dict], li
     return rows, [c for c, _ in pairs], [n for _, n in pairs]
 
 
-def batches(clean, noisy, batch_size, crop, rng):
-    """Yield aligned crops; utterances shorter than the crop are zero-padded."""
+def remix(y, length, clean, noisy, rng, snr_range):
+    """Clean crop y plus the noise of a random training utterance at a random SNR.
+
+    The noise n = noisy - clean of utterance j is cropped (or tiled) to the
+    valid length and scaled so that 10 log10(|y|^2 / |n|^2) equals the drawn SNR.
+    Returns None when the crop is (near) silent, so the caller keeps the original.
+    """
+    j = rng.integers(len(clean))
+    nz = (noisy[j].astype(np.float32) - clean[j].astype(np.float32)) / 32768.0
+    if len(nz) >= length:
+        o = rng.integers(0, len(nz) - length + 1)
+        nz = nz[o:o + length]
+    else:
+        nz = np.resize(nz, length)  # tile short noise
+    snr = rng.uniform(*snr_range)
+    ey = float(np.dot(y[:length], y[:length]))
+    en = float(np.dot(nz, nz))
+    if ey < 1e-6 or en < 1e-10:
+        return None
+    x = y.copy()
+    x[:length] += nz * np.sqrt(ey / (en * 10.0 ** (snr / 10.0)))
+    return x
+
+
+def batches(clean, noisy, batch_size, crop, rng, aug=None):
+    """Yield aligned crops; utterances shorter than the crop are zero-padded.
+
+    aug (argparse namespace) enables remixing, clean-input examples and gain;
+    with aug=None or all options off, the random stream and the batches are
+    identical to the midway version.
+    """
+    use_mix = aug is not None and (aug.remix_prob > 0 or aug.clean_prob > 0)
+    use_gain = aug is not None and aug.gain_db is not None
     order = rng.permutation(len(clean))
     for start in range(0, len(order) - batch_size + 1, batch_size):
         xb = np.zeros((batch_size, crop), np.float32)
@@ -75,9 +123,53 @@ def batches(clean, noisy, batch_size, crop, rng):
             n = len(clean[idx])
             off = rng.integers(0, n - crop + 1) if n > crop else 0
             seg = slice(off, off + crop)
-            xb[k, : min(n, crop)] = noisy[idx][seg] / 32768.0
-            yb[k, : min(n, crop)] = clean[idx][seg] / 32768.0
+            length = min(n, crop)
+            xb[k, :length] = noisy[idx][seg] / 32768.0
+            yb[k, :length] = clean[idx][seg] / 32768.0
+            changed = False
+            if use_mix:
+                u = rng.random()
+                if u < aug.clean_prob:
+                    xb[k] = yb[k]
+                    changed = True
+                elif u < aug.clean_prob + aug.remix_prob:
+                    x = remix(yb[k], length, clean, noisy, rng, aug.remix_snr)
+                    if x is not None:
+                        xb[k] = x
+                        changed = True
+            if use_gain:
+                g = np.float32(10.0 ** (rng.uniform(*aug.gain_db) / 20.0))
+                xb[k] *= g
+                yb[k] *= g
+                changed = True
+            if changed:
+                peak = float(np.abs(xb[k]).max())
+                if peak > 1.0:
+                    s = np.float32(0.999 / peak)
+                    xb[k] *= s
+                    yb[k] *= s
         yield torch.from_numpy(xb), torch.from_numpy(yb)
+
+
+class EMA:
+    """Exponential moving average of every floating-point tensor in the state
+    dict (parameters and BatchNorm statistics); integer buffers are copied."""
+
+    def __init__(self, model: torch.nn.Module, decay: float):
+        self.decay = decay
+        self.steps = 0
+        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        self.steps += 1
+        d = min(self.decay, (1 + self.steps) / (10 + self.steps))  # short warm-up
+        for k, v in model.state_dict().items():
+            s = self.shadow[k]
+            if v.dtype.is_floating_point:
+                s.mul_(d).add_(v.detach(), alpha=1 - d)
+            else:
+                s.copy_(v)
 
 
 def neg_si_snr(estimate: torch.Tensor, target: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -200,7 +292,21 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=int(os.environ.get("NSLOTS", 4)))
     ap.add_argument("--limit", type=int, default=0, help="debug: use only N utterances per split")
+    ap.add_argument("--remix-prob", type=float, default=0.0,
+                    help="probability of re-mixing an example with another training noise")
+    ap.add_argument("--remix-snr", type=float, nargs=2, default=(-5.0, 20.0), metavar=("LO", "HI"))
+    ap.add_argument("--clean-prob", type=float, default=0.0,
+                    help="probability of a clean-in/clean-out example")
+    ap.add_argument("--gain-db", type=float, nargs=2, default=None, metavar=("LO", "HI"),
+                    help="random level change in dB applied to input and target")
+    ap.add_argument("--ema", type=float, default=0.0, help="EMA decay, e.g. 0.999 (0 = off)")
+    ap.add_argument("--init", type=Path, default=None,
+                    help="initial weights (.safetensors) when not resuming")
+    ap.add_argument("--select", choices=["noisy", "score"], default="noisy",
+                    help="model selection: dev A(D) on noisy input, or the dev leaderboard formula")
     args = ap.parse_args()
+    if args.remix_prob + args.clean_prob > 1.0:
+        ap.error("--remix-prob + --clean-prob must be <= 1")
 
     args.run.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -226,6 +332,7 @@ def main() -> None:
 
     start_epoch, best, stale, history = 1, -1.0, 0, []
     resume = args.run / "last.pt"
+    ema = None
     if resume.exists():
         state = torch.load(resume, map_location=device, weights_only=False)
         model.load_state_dict(state["model"])
@@ -235,8 +342,25 @@ def main() -> None:
         torch.set_rng_state(state["torch_rng"].cpu())
         start_epoch, best, stale, history = (state["epoch"] + 1, state["best"],
                                              state["stale"], state["history"])
-        print(f"resumed from epoch {state['epoch']} (best dev A = {best:.4f})", flush=True)
+        if args.ema > 0:
+            ema = EMA(model, args.ema)
+            if state.get("ema") is not None:
+                ema.shadow = state["ema"]
+                ema.steps = state.get("ema_steps", 0)
+        print(f"resumed from epoch {state['epoch']} (best = {best:.4f})", flush=True)
     else:
+        if args.init is not None:
+            # Load every tensor whose name and shape match (e.g. the conv encoder/
+            # decoder and the forward LSTM direction of a causal checkpoint into the
+            # bidirectional model); everything else keeps its fresh initialisation.
+            src = load_file(str(args.init), device=str(device))
+            own = model.state_dict()
+            used = {k: v for k, v in src.items() if k in own and own[k].shape == v.shape}
+            model.load_state_dict(used, strict=False)
+            fresh = sorted(k for k in own if k not in used)
+            print(f"initialised {len(used)}/{len(own)} tensors from {args.init}; "
+                  f"fresh: {len(fresh)} ({', '.join(fresh[:4])}{', ...' if len(fresh) > 4 else ''})",
+                  flush=True)
         (args.run / "config.json").write_text(json.dumps({
             **{k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
             "parameters": params, "git_commit": git_commit(),
@@ -244,6 +368,11 @@ def main() -> None:
             "torch": torch.__version__, "train_utterances": len(train_clean),
             "dev_utterances": len(dev_clean),
         }, indent=2) + "\n")
+
+    if args.ema > 0 and ema is None:
+        ema = EMA(model, args.ema)
+    # The network that is evaluated and saved: the EMA copy when enabled.
+    eval_model = copy.deepcopy(model) if ema is not None else model
 
     crop = int(args.crop_seconds * SAMPLE_RATE)
     with ProcessPoolExecutor(args.workers) as pool:
@@ -253,7 +382,7 @@ def main() -> None:
                 torch.cuda.reset_peak_memory_stats(device)
             model.train()
             losses, terms = [], []
-            for x, y in batches(train_clean, train_noisy, args.batch_size, crop, rng):
+            for x, y in batches(train_clean, train_noisy, args.batch_size, crop, rng, args):
                 x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
                 loss, parts = objective(model(x), y)
                 optim.zero_grad(set_to_none=True)
@@ -261,18 +390,32 @@ def main() -> None:
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
                 if torch.isfinite(grad_norm):
                     optim.step()
+                    if ema is not None:
+                        ema.update(model)
                 losses.append(loss.item())
                 terms.append(parts)
             train_seconds = time.time() - t_epoch
             peak_gib = (torch.cuda.max_memory_allocated(device) / 2**30
                         if device.type == "cuda" else 0.0)
 
-            dev = evaluate(model, dev_clean, dev_noisy, device, pool, objective)
+            if ema is not None:
+                eval_model.load_state_dict(ema.shadow)
+            dev = evaluate(eval_model, dev_clean, dev_noisy, device, pool, objective)
             sched.step(dev["loss"])
-            improved = dev["quality"] > best
+            if args.select == "score":
+                # Clean preservation: the same model run on the clean dev inputs.
+                devc = evaluate(eval_model, dev_clean, dev_clean, device, pool, objective)
+                dev["clean_quality"] = devc["quality"]
+                dev["clean_max_peak"] = devc["max_peak"]
+                dev["score"] = leaderboard(dev["quality"], devc["quality"])
+                criterion = dev["score"]
+            else:
+                criterion = dev["quality"]
+            improved = criterion > best
             if improved:
-                best, stale = dev["quality"], 0
-                weights = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
+                best, stale = criterion, 0
+                weights = {k: v.detach().cpu().contiguous()
+                           for k, v in eval_model.state_dict().items()}
                 atomic_write(args.run / "model.safetensors", lambda p: save_file(weights, str(p)))
             else:
                 stale += 1
@@ -290,7 +433,11 @@ def main() -> None:
                 "".join(json.dumps(h) + "\n" for h in history)))
             print(f"epoch {epoch:3d}  train {record['train_loss']:7.3f}  dev {dev['loss']:7.3f}  "
                   f"PESQ {dev['pesq']:.3f}  STOI {dev['stoi']:.4f}  SI-SDR {dev['si_sdr']:6.2f}  "
-                  f"A {dev['quality']:.4f}{' *' if improved else '  '}  lr {record['lr']:.1e}  "
+                  f"A {dev['quality']:.4f}"
+                  + (f"  Aclean {dev['clean_quality']:.4f}  score {dev['score']:.2f}"
+                     if args.select == "score" else "")
+                  + f"{' *' if improved else '  '}  lr {record['lr']:.1e}  "
+                  f"peak {dev['max_peak']:.3f}  "
                   f"{record['epoch_seconds']:.0f}s  {peak_gib:.1f} GiB", flush=True)
 
             state = {
@@ -298,6 +445,8 @@ def main() -> None:
                 "sched": sched.state_dict(), "rng": rng.bit_generator.state,
                 "torch_rng": torch.get_rng_state(), "epoch": epoch, "best": best,
                 "stale": stale, "history": history,
+                "ema": ema.shadow if ema is not None else None,
+                "ema_steps": ema.steps if ema is not None else 0,
             }
             atomic_write(resume, lambda p: torch.save(state, p))
             if stale >= args.early_stop:
@@ -305,7 +454,8 @@ def main() -> None:
                 break
 
     gpu_hours = sum(h["epoch_seconds"] for h in history) / 3600
-    print(f"best dev A = {best:.4f}; {gpu_hours:.2f} GPU-hours over {len(history)} epochs")
+    label = "dev score" if args.select == "score" else "dev A"
+    print(f"best {label} = {best:.4f}; {gpu_hours:.2f} GPU-hours over {len(history)} epochs")
 
 
 if __name__ == "__main__":
