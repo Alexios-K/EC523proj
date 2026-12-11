@@ -4,6 +4,7 @@
 # clean input (clean preservation), then the leaderboard formula.
 #
 #   qsub -N eval_dccrn -v RUN=dccrn_seed0 jobs/eval_dev.sh
+#   qsub -N eval_x -v RUN=x,SOURCE=$PWD/train/dccrn_causal.py jobs/eval_dev.sh
 #
 #$ -P ec523kb
 #$ -l h_rt=02:00:00
@@ -19,6 +20,8 @@ RUN=${RUN:?set RUN}
 ROOT=$PWD
 OUT=$ROOT/runs/$RUN/dev_eval
 CKPT=${CKPT:-$ROOT/runs/$RUN/model.safetensors}
+# Model source the checkpoint was trained with (default: the submission).
+SOURCE=${SOURCE:-$ROOT/cli/submission/model.py}
 
 module load miniconda academic-ml/spring-2026
 conda activate spring-2026-pyt
@@ -32,9 +35,9 @@ NOISY_REPORT=$ROOT/runs/noisy_input_dev_report.json
 
 rm -rf "$OUT"
 python enhance.py --checkpoint "$CKPT" --input ../data/dev/noisy \
-    --output "$OUT/enhanced_noisy" --device cuda
+    --output "$OUT/enhanced_noisy" --device cuda --source "$SOURCE"
 python enhance.py --checkpoint "$CKPT" --input ../data/dev/clean \
-    --output "$OUT/enhanced_clean" --device cuda
+    --output "$OUT/enhanced_clean" --device cuda --source "$SOURCE"
 python evaluate.py --clean ../data/dev/clean --enhanced "$OUT/enhanced_noisy" \
     --report "$OUT/noisy_report.json"
 python evaluate.py --clean ../data/dev/clean --enhanced "$OUT/enhanced_clean" \
