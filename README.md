@@ -8,8 +8,12 @@ Single-channel speech enhancement on VoiceBank-DEMAND at 16 kHz.
 - **Modification:** the same network and data, trained with SI-SNR plus a
   power-law compressed spectral loss (Braun & Tashev, 2021) with exponent
   c = 0.3. An ablation with c = 1 (no compression) isolates the compression.
-- **Submitted checkpoint:** `cli/submission/model.safetensors`, the c = 0.3
-  model (3,671,053 parameters).
+- **Final submitted checkpoint:** `cli/submission/model.safetensors`, the
+  same loss (c = 0.3, lambda = 500) with a bidirectional complex LSTM and
+  extra training data augmentation (4,985,869 parameters, SHA-256
+  `ef54984f4f166b505eb315ef8c9ef7198289c24b0fbae7a75799383ca91914c9`).
+- **Midway checkpoint:** the causal c = 0.3 model (3,671,053 parameters). Its
+  model source is `train/dccrn_causal.py`.
 
 ## Quick start: inference
 
@@ -72,7 +76,7 @@ source .venv/bin/activate
 | Path | Contents |
 |---|---|
 | `cli/submission/model.py` | The model: DCCRN-E with `build_enhancer(sample_rate)` and `enhance(waveform, sample_rate)`, as the course interface requires. |
-| `cli/submission/model.safetensors` | Submitted weights (c = 0.3 model). |
+| `cli/submission/model.safetensors` | Final submitted weights (BiLSTM + augmentation, c = 0.3 loss). |
 | `cli/infer.py` | Inference for one file or a folder (this project). |
 | `cli/enhance.py`, `evaluate.py`, `score.py`, `metrics.py`, `common.py`, `tests/` | Course-provided runner, evaluator, and tests (unmodified). |
 | `train/prepare_data.py` | Pair verification and the speaker-held-out train/dev split. |
@@ -95,7 +99,9 @@ reference code:
 - Decoder: mirrored complex transposed convolutions with skip connections.
 - E mask: a tanh-bounded magnitude plus a phase rotation applied to the noisy
   spectrum, then the inverse STFT to the exact input length.
-- Causal in time.
+- Final model: both complex LSTM layers are bidirectional, so the model is
+  not causal. The midway model (`train/dccrn_causal.py`) is causal.
+- `enhance()` turns cuDNN off so repeated GPU runs give identical outputs.
 
 The paper's text lists channels 32-64-128-128-256-256, but its reported 3.7M
 parameters match the reference code's 32-64-128-256-256-256 (3.67M), which is
@@ -134,6 +140,16 @@ All commands run from the repository root.
    - Resubmitting with the same `RUN` resumes from `runs/$RUN/last.pt`.
    - Outputs go to `runs/$RUN/`: `model.safetensors`, `history.jsonl`,
      `config.json` (with git commit), and `last.pt`.
+   **Final model** (trained from scratch, seed 0, 100 epochs, best epoch 98,
+   6.96 GPU hours, 7.0 GiB peak memory). These flags match
+   `report/final_run/bilstm_aug_seed0/config.json`, which also holds the
+   run's `history.jsonl`, dev reports, and `last.pt`:
+   ```sh
+   qsub -N final -v RUN=bilstm_aug_seed0,SEED=0 jobs/train.sh \
+       --loss sisnr+comp --comp-power 0.3 --comp-weight 500 \
+       --remix-prob 0.5 --remix-snr -5 20 --clean-prob 0.1 --gain-db -10 6 \
+       --ema 0.999 --select score --epochs 100
+   ```
 3. **Evaluate** through the official enhance -> evaluate chain on noisy and
    clean dev inputs, then **compare**:
    ```sh
@@ -142,14 +158,15 @@ All commands run from the repository root.
        comp_c03=runs/dccrn_comp_c03_seed0/dev_eval comp_c1=runs/dccrn_comp_c1_seed0/dev_eval
    ```
 
-## Dev results (one seed per system)
+## Dev results
 
 | System | PESQ | STOI | SI-SDR (dB) | A(D) noisy | A(D) clean input | Dev score |
 |---|---|---|---|---|---|---|
 | Noisy input | 1.554 | 0.826 | 6.27 | 0.433 | — | — |
 | DCCRN (seed paper, SI-SNR) | 2.414 | 0.872 | 15.59 | 0.615 | 0.920 | 66.09 |
-| + compressed loss, c = 0.3 (submitted) | 2.681 | 0.884 | 15.57 | 0.649 | 0.931 | 69.12 |
+| + compressed loss, c = 0.3 (midway) | 2.681 | 0.884 | 15.57 | 0.649 | 0.931 | 69.12 |
 | + uncompressed loss, c = 1 (ablation) | 2.423 | 0.875 | 15.56 | 0.617 | 0.927 | 66.33 |
+| Final: + BiLSTM + augmentation (submitted) | 2.893 | 0.897 | 16.13 | 0.681 | 0.999 | 72.90 |
 
 Dev score is the leaderboard formula applied to dev:
 100 (0.85 A(noisy) + 0.15 A(clean input)).
@@ -158,10 +175,19 @@ Against DCCRN, c = 0.3 changes dev score by +3.03 (95% paired bootstrap
 interval [+2.88, +3.19] over utterances) and improves 92% of utterances.
 Model selection also used dev, so these are not held-out numbers.
 
-## Known limitation
+## Report material
+
+- `report/final_report.md` and `report/final_report.pdf`: the final report.
+  Rebuild with `python report/build_report.py --source report/final_report.md --output report/final_report.pdf`.
+- `report/audio_files/`: listening example p230_300 (noisy, enhanced, clean).
+- `results/`: dev reports, configs, and histories of every DCCRN run,
+  including the second seeds and the lambda sweep. `results/comparison_followups.md`
+  holds the paired comparisons.
+
+## Output range
 
 The model has no output limiter, because the rules forbid clipping or
-renormalising outputs. On every speech input we tested (all dev files and the
-13 loudest training files, input peaks up to 0.988) output peaks stay at or
-below 0.72. A synthetic full-scale square wave, however, produces an output
-peak of about 1.23, which the runner rejects.
+renormalising outputs. The midway model produced peaks above 1.0 on some
+synthetic full-scale inputs. The final model passes all 22 cases in
+`cli/edge_cases.py` (largest output peak 0.9997, on hard clipped speech),
+and no dev output peaks above 0.53.
