@@ -1,0 +1,38 @@
+{
+  "run": "runs/bilstm_aug_seed0",
+  "source": "/projectnb/ec523kb/students/jredick/EC523proj/cli/submission/model.py",
+  "manifest": "/projectnb/ec523kb/students/jredick/EC523proj/data/manifest.csv",
+  "epochs": 100,
+  "batch_size": 16,
+  "crop_seconds": 4.0,
+  "lr": 0.001,
+  "lr_patience": 2,
+  "early_stop": 10,
+  "clip_grad": 5.0,
+  "loss": "sisnr+comp",
+  "comp_power": 0.3,
+  "comp_alpha": 0.3,
+  "comp_weight": 500.0,
+  "seed": 0,
+  "workers": 8,
+  "limit": 0,
+  "remix_prob": 0.5,
+  "remix_snr": [
+    -5.0,
+    20.0
+  ],
+  "clean_prob": 0.1,
+  "gain_db": [
+    -10.0,
+    6.0
+  ],
+  "ema": 0.999,
+  "init": null,
+  "select": "score",
+  "parameters": 4985869,
+  "git_commit": "ab0802db30daaf66d03cbd8bddf3253b10c3309a",
+  "device": "NVIDIA L40S",
+  "torch": "2.9.1+cu128",
+  "train_utterances": 10827,
+  "dev_utterances": 745
+}
